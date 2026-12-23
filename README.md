@@ -169,6 +169,31 @@ This repository's optional Branch Context is maintained on the [`py-scripts-cont
 
 See the [Branch Context guidance](https://github.com/mikebd/ai-agent-skills/tree/main/shared/references/branch-context) for the overall model and conventions.
 
+### Worktree preparation
+
+Run `scripts/dx/setup-worktree-links.sh` from a secondary Git worktree to
+link its missing `.context` path to the primary worktree's `.context`.
+Existing files, directories and symlinks (including dangling symlinks) are
+preserved. A missing source or a primary-worktree target is a successful no-op.
+Each worktree has its own Python environment.
+
+```bash
+scripts/dx/setup-worktree-links.sh --dry-run
+scripts/dx/setup-worktree-links.sh --target /path/to/secondary-worktree
+```
+
+For automatic preparation, pass `--prepare scripts/dx/setup-worktree-links.sh`
+to `ai-agent-launcher launcher create`, `worktree new`, or `worktree stack`.
+The launcher invokes the helper with `--target` and the selected worktree's
+path. See [preparation helpers](docs/ai-agent-launcher/README.md#preparation-helpers).
+
+This optional local development helper requires Bash, Git and a checkout of
+[`mikebd/bash-scripts`](https://github.com/mikebd/bash-scripts) containing
+`git/worktree-links.sh` and `lib/requirements.sh`. The default checkout is
+`$HOME/src/mikebd/bash/scripts`. Set `MIKEBD_BASH_SCRIPTS_ROOT` to use a
+different checkout. The same dependency is needed to run the local integration
+test with `scripts/dx/test-worktree-links.sh`.
+
 ### Setup
 
 ```bash
