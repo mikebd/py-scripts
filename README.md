@@ -131,20 +131,25 @@ repository is followed to its validated repository root, even outside the
 search roots. Each canonical repository is updated at most once.
 
 Discovery skips empty `.git` directories and continues searching their
-containing directories for nested repositories. Invalid Git metadata, such
-as a worktree pointer to missing metadata, blocks the batch and reports Git's
-diagnostic.
+containing directories for nested repositories. When permissions prevent
+scanning an incidental directory and discovery finds no evidence of a Git
+repository there, the command warns and continues. Permission failures at
+search roots, apparent repositories, and required worktrees block the batch.
+Other unexpected scan errors also block the batch. Invalid Git metadata, such
+as a worktree pointer to missing metadata, blocks the batch with Git's diagnostic.
 
 The command first checks every selected repository, every discovered Branch
 Context target, and the nearest enclosing Git worktree of each discovered
 Branch Context symlink, including source worktrees on feature branches and
 untracked files in all required worktrees. If any required worktree is dirty
 or cannot be inspected, or a discovered Git root cannot be validated, it
-performs no remote inspection, fetches or pulls. Missing remote branches are
-ignored. When multiple remotes have incoming changes, it chooses the tip
-containing all other incoming tips. Equal tips use the lexicographically first
-remote name, while divergent tips reject that repository. Pulls run serially
-as `git pull . <inspected-tip>` to
+performs no remote inspection, fetches or pulls. The command checks and fetches
+the full `refs/heads/<branch>` ref and skips missing remote branches. If a
+fetched tip differs from the initial advertisement, the command checks the
+branch again before using that tip. When multiple remotes have incoming
+changes, it chooses the tip containing all other incoming tips. Equal tips
+use the lexicographically first remote name, while divergent tips reject that
+repository. Pulls run serially as `git pull . <inspected-tip>` to
 integrate the already-fetched inspected commit without requesting it from the
 remote again, while respecting the user's existing Git pull configuration.
 Each updated repository is reported with an abbreviated `old..new` SHA range

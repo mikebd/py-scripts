@@ -1,6 +1,8 @@
+import errno
 import os
 import signal
 import subprocess
+from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -129,6 +131,80 @@ def test_dry_run_supports_linked_worktree(
 
     assert f"  {old_head[:7]}..{tip[:7]}" in capsys.readouterr().out
     assert _git_state(worktree) == before
+
+
+def test_dry_run_and_real_update_fetch_branch_when_tag_has_same_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository, tip = _repository_with_incoming_commit(tmp_path)
+    updater = tmp_path / "updater"
+    _git(updater, "checkout", "--detach", "HEAD^")
+    _commit(updater, "tag-only")
+    _git(updater, "tag", "main")
+    _git(updater, "push", "origin", "refs/tags/main")
+    assert _git_text(updater, "rev-parse", "refs/tags/main") != tip
+    before = _git_state(repository)
+
+    assert command.main(["--dry-run", str(repository)]) == 0
+    preview = capsys.readouterr().out
+    assert preview == (
+        f"{repository}: origin/main would update 1 commits\n  {before[0][:7]}..{tip[:7]}\n"
+    )
+    assert _git_state(repository) == before
+
+    assert command.main([str(repository)]) == 0
+    assert capsys.readouterr().out == preview.replace("would update", "updated")
+    assert _git_text(repository, "rev-parse", "HEAD") == tip
+
+
+def test_skips_missing_branch_when_tag_matches_ls_remote_pattern(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository, _ = _repository_with_incoming_commit(tmp_path)
+    updater = tmp_path / "updater"
+    _git(updater, "tag", "refs/heads/main")
+    _git(updater, "push", "origin", "refs/tags/refs/heads/main")
+    _git(tmp_path / "remote.git", "update-ref", "-d", "refs/heads/main")
+    before = _git_state(repository)
+
+    for options in (["--dry-run"], []):
+        assert command.main([*options, str(repository)]) == 0
+        captured = capsys.readouterr()
+        assert captured.out == captured.err == ""
+        assert _git_state(repository) == before
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_rejects_tag_fetched_after_remote_branch_disappears(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], dry_run: bool
+) -> None:
+    repository, _ = _repository_with_incoming_commit(tmp_path)
+    remote = tmp_path / "remote.git"
+    updater = tmp_path / "updater"
+    _commit(updater, "tag-only")
+    _git(updater, "tag", "refs/heads/main")
+    _git(updater, "push", "origin", "refs/tags/refs/heads/main")
+    before = _git_state(repository)
+    original_git = command._git
+
+    def delete_before_fetch(path: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        if arguments[0] == "fetch":
+            _git(remote, "update-ref", "-d", "refs/heads/main")
+        return original_git(path, arguments)
+
+    mocker.patch.object(command, "_git", side_effect=delete_before_fetch)
+    options = ["--dry-run"] if dry_run else []
+
+    assert command.main([*options, str(repository)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err in {
+        f"error: {repository}: unable to verify fetched origin/main as the remote branch tip\n",
+        f"error: {repository}: unable to fetch origin/main\n",
+    }
+    assert _git_text(repository, "rev-parse", "HEAD") == before[0]
+    if dry_run:
+        assert _git_state(repository) == before
 
 
 def test_discover_repositories_includes_nested_clone_and_worktree(tmp_path: Path) -> None:
@@ -413,6 +489,99 @@ def test_unreadable_git_directory_blocks_updates(
         marker.chmod(0o700)
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_unlistable_directory_without_visible_git_marker(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], explicit: bool
+) -> None:
+    repository = _init_repository(tmp_path / "repository")
+    private = tmp_path / "private"
+    private.mkdir()
+    process = mocker.patch.object(command, "_process", return_value=(None, None))
+    roots = [str(tmp_path), str(private)] if explicit else [str(tmp_path)]
+    private.chmod(0)
+    try:
+        if os.access(private, os.R_OK):
+            pytest.skip("filesystem permissions do not restrict this process")
+        assert command.main(roots) == int(explicit)
+        severity = "error" if explicit else "warning"
+        assert f"{severity}: {private}: unable to scan directory" in capsys.readouterr().err
+        if explicit:
+            process.assert_not_called()
+        else:
+            process.assert_called_once_with(repository, "main")
+    finally:
+        private.chmod(0o700)
+
+
+def test_unlistable_worktree_with_visible_git_marker_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    private = _init_repository(tmp_path / "private")
+    _init_repository(tmp_path / "repository")
+    validate = mocker.spy(command, "_repository_root")
+    process = mocker.patch.object(command, "_process")
+    private.chmod(0o100)
+    try:
+        if os.access(private, os.R_OK):
+            pytest.skip("filesystem permissions do not restrict this process")
+        assert (private / ".git").is_dir()
+        assert command.main([str(tmp_path)]) == 1
+        assert f"error: {private}: unable to scan directory" in capsys.readouterr().err
+        validate.assert_any_call(private)
+        process.assert_not_called()
+    finally:
+        private.chmod(0o700)
+
+
+@pytest.mark.parametrize("git_marker", [False, True])
+def test_listable_directory_with_unsearchable_entries(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], git_marker: bool
+) -> None:
+    repository = _init_repository(tmp_path / "repository")
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / ".context").symlink_to(tmp_path / "missing")
+    if git_marker:
+        (private / ".git").mkdir()
+    process = mocker.patch.object(command, "_process", return_value=(None, None))
+    private.chmod(0o400)
+    try:
+        if os.access(private, os.X_OK):
+            pytest.skip("filesystem permissions do not restrict this process")
+        assert ".context" in os.listdir(private)
+        assert command.main([str(tmp_path)]) == int(git_marker)
+        errors = capsys.readouterr().err
+        if git_marker:
+            assert f"error: {private}: unable to inspect Git repository marker" in errors
+            process.assert_not_called()
+        else:
+            assert f"warning: {private}: unable to scan directory" in errors
+            process.assert_called_once_with(repository, "main")
+    finally:
+        private.chmod(0o700)
+
+
+def test_unexpected_scan_error_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_repository(tmp_path / "repository")
+    incidental = tmp_path / "incidental"
+    incidental.mkdir()
+    original_scandir = os.scandir
+
+    def failing_scandir(path: str | Path) -> Iterator[os.DirEntry[str]]:
+        if Path(path) == incidental:
+            raise OSError(errno.EIO, "I/O error", str(incidental))
+        return original_scandir(path)
+
+    mocker.patch.object(os, "scandir", side_effect=failing_scandir)
+    process = mocker.patch.object(command, "_process")
+
+    assert command.main([str(tmp_path)]) == 1
+    assert f"error: {incidental}: unable to scan directory" in capsys.readouterr().err
+    process.assert_not_called()
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_invalid_targets_are_skipped_but_invalid_git_markers_block(
     tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], dry_run: bool
@@ -563,7 +732,7 @@ def test_remote_tips_silently_skips_missing_branch(mocker: MockerFixture) -> Non
         if arguments[:2] == ["ls-remote", "--exit-code"] and arguments[2] == "backup":
             return subprocess.CompletedProcess([], 2, "", "")
         if arguments[:2] == ["ls-remote", "--exit-code"]:
-            return subprocess.CompletedProcess([], 0, "tip refs/heads/main\n", "")
+            return subprocess.CompletedProcess([], 0, "tip\trefs/heads/main\n", "")
         if arguments[:2] == ["fetch", "--quiet"]:
             return subprocess.CompletedProcess([], 0, "", "")
         if arguments == ["rev-parse", "FETCH_HEAD"]:
@@ -584,7 +753,7 @@ def test_remote_tips_rejects_fetch_failure(mocker: MockerFixture) -> None:
         if arguments == ["remote"]:
             return subprocess.CompletedProcess([], 0, "origin\n", "")
         if arguments[:2] == ["ls-remote", "--exit-code"]:
-            return subprocess.CompletedProcess([], 0, "tip refs/heads/main\n", "")
+            return subprocess.CompletedProcess([], 0, "tip\trefs/heads/main\n", "")
         return subprocess.CompletedProcess([], 1, "", "network failure")
 
     mocker.patch.object(command, "_git", side_effect=fake_git)
@@ -595,12 +764,14 @@ def test_remote_tips_rejects_fetch_failure(mocker: MockerFixture) -> None:
 def test_remote_tips_fetches_live_branch_into_scratch(mocker: MockerFixture) -> None:
     repository = Path("repo")
     scratch = Path("scratch")
+    advertised_tip = "advertised"
 
     def fake_git(path: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal advertised_tip
         if path == repository and arguments == ["remote"]:
             return subprocess.CompletedProcess([], 0, "origin\n", "")
         if path == repository and arguments[:2] == ["ls-remote", "--exit-code"]:
-            return subprocess.CompletedProcess([], 0, "inspected refs/heads/main\n", "")
+            return subprocess.CompletedProcess([], 0, f"{advertised_tip}\trefs/heads/main\n", "")
         if path == repository and arguments == ["remote", "get-url", "origin"]:
             return subprocess.CompletedProcess([], 0, "remote-url\n", "")
         if path == scratch and arguments == [
@@ -610,6 +781,7 @@ def test_remote_tips_fetches_live_branch_into_scratch(mocker: MockerFixture) -> 
             "remote-url",
             "refs/heads/main:refs/pull-trunk-branches/0",
         ]:
+            advertised_tip = "inspected"
             return subprocess.CompletedProcess([], 0, "", "")
         if path == scratch and arguments == ["rev-parse", "refs/pull-trunk-branches/0"]:
             return subprocess.CompletedProcess([], 0, "inspected\n", "")

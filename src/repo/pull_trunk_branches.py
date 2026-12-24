@@ -49,6 +49,7 @@ class _Discovery:
     branch_contexts: set[Path] = field(default_factory=set[Path])
     sources: set[Path] = field(default_factory=set[Path])
     errors: dict[Path, str] = field(default_factory=dict[Path, str])
+    warnings: dict[Path, str] = field(default_factory=dict[Path, str])
 
     def resolve(self, path: Path) -> Path | None:
         try:
@@ -90,9 +91,41 @@ class _Discovery:
             if _is_branch_context(candidate):
                 self.branch_contexts.add(candidate)
 
+    def scan_error(
+        self,
+        directory: Path,
+        error: OSError,
+        *,
+        required: bool,
+        has_marker: bool | None = None,
+    ) -> None:
+        if isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            return
+        problem = f"unable to scan directory: {error}"
+        if isinstance(error, PermissionError):
+            if has_marker is None:
+                try:
+                    (directory / ".git").lstat()
+                except (FileNotFoundError, NotADirectoryError, PermissionError):
+                    has_marker = False
+                except OSError as marker_error:
+                    self.errors[directory] = (
+                        f"unable to inspect Git repository marker: {marker_error}"
+                    )
+                    return
+                else:
+                    has_marker = True
+                    self.add_repository(directory)
+            if not (required or has_marker or directory in self.repositories):
+                self.warnings.setdefault(directory, problem)
+                return
+        self.errors.setdefault(directory, problem)
+
     def add_context_symlink(self, link: Path, target: Path) -> None:
         try:
-            is_directory = target.is_dir()
+            is_directory = stat.S_ISDIR(target.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return
         except OSError:
             self.errors[link] = "unable to inspect directory symlink target"
             return
@@ -146,22 +179,28 @@ def _is_context_symlink(link: Path, target: Path) -> bool:
 def _discover_repositories(search_roots: tuple[Path, ...] | list[Path]) -> _Discovery:
     discovery = _Discovery()
     visited: set[Path] = set()
+    resolved_roots = [(supplied, discovery.resolve(supplied)) for supplied in search_roots]
+    explicit_roots = {root for _, root in resolved_roots if root is not None}
 
-    def on_walk_error(error: OSError) -> None:
-        if error.filename is not None and not isinstance(
-            error, (FileNotFoundError, NotADirectoryError)
-        ):
-            discovery.errors[Path(error.filename)] = "unable to scan directory"
-
-    for supplied_root in search_roots:
-        root = discovery.resolve(supplied_root)
+    for supplied_root, root in resolved_roots:
         if root is None:
             continue
-        if supplied_root.is_symlink() and _is_context_symlink(supplied_root, root):
-            discovery.add_context_symlink(supplied_root, root)
+        try:
+            if stat.S_ISLNK(supplied_root.lstat().st_mode) and _is_context_symlink(
+                supplied_root, root
+            ):
+                discovery.add_context_symlink(supplied_root, root)
+                continue
+            if not stat.S_ISDIR(root.stat().st_mode):
+                continue
+        except OSError as error:
+            discovery.scan_error(root, error, required=True)
             continue
-        if not root.is_dir():
-            continue
+
+        def on_walk_error(error: OSError, search_root: Path = root) -> None:
+            directory = Path(error.filename) if error.filename is not None else search_root
+            discovery.scan_error(directory, error, required=directory in explicit_roots)
+
         for current, directories, files in os.walk(
             root, topdown=True, onerror=on_walk_error, followlinks=False
         ):
@@ -170,7 +209,9 @@ def _discover_repositories(search_roots: tuple[Path, ...] | list[Path]) -> _Disc
                 directories.clear()
                 continue
             visited.add(current_path)
-            discovery.add_repository(current_path)
+            has_marker = ".git" in directories or ".git" in files
+            if has_marker:
+                discovery.add_repository(current_path)
             if ".git" in directories:
                 directories.remove(".git")
             # os.walk can classify a symlink with an inaccessible target as
@@ -178,7 +219,17 @@ def _discover_repositories(search_roots: tuple[Path, ...] | list[Path]) -> _Disc
             candidates = directories + [name for name in files if _is_branch_context(Path(name))]
             for name in candidates:
                 link = current_path / name
-                if link.is_symlink():
+                try:
+                    is_symlink = stat.S_ISLNK(link.lstat().st_mode)
+                except OSError as error:
+                    discovery.scan_error(
+                        current_path,
+                        error,
+                        required=current_path in explicit_roots,
+                        has_marker=has_marker,
+                    )
+                    continue
+                if is_symlink:
                     target = discovery.resolve(link)
                     if target is not None and _is_context_symlink(link, target):
                         discovery.add_context_symlink(link, target)
@@ -245,19 +296,25 @@ def _remote_tips(
     tips: list[_RemoteTip] = []
     remotes = sorted(line.strip() for line in remotes_result.stdout.splitlines() if line.strip())
     comparison_repository = inspection_repository or repository
+    branch_ref = f"refs/heads/{branch}"
+    branch_ref_column = f"\t{branch_ref}"
     for index, remote in enumerate(remotes):
         scratch_ref = f"refs/pull-trunk-branches/{index}"
-        exists = _git(repository, ["ls-remote", "--exit-code", remote, f"refs/heads/{branch}"])
+        lookup = ["ls-remote", "--exit-code", remote, branch_ref]
+        exists = _git(repository, lookup)
         if exists.returncode == 2:
             continue
         if exists.returncode != 0:
             return f"unable to inspect {remote}/{branch}"
+        # ls-remote also matches ref-name suffixes, including those of tags.
+        advertised = next(
+            (line for line in exists.stdout.splitlines() if line.endswith(branch_ref_column)), None
+        )
+        if advertised is None:
+            continue
         if inspection_repository is None:
-            fetched = _git(repository, ["fetch", "--quiet", remote, branch])
+            fetched = _git(repository, ["fetch", "--quiet", remote, branch_ref])
         else:
-            fields = exists.stdout.split()
-            if not fields:
-                return f"unable to inspect {remote}/{branch}"
             remote_url = _git(repository, ["remote", "get-url", remote])
             if remote_url.returncode != 0:
                 return f"unable to inspect {remote}/{branch}"
@@ -268,7 +325,7 @@ def _remote_tips(
                     "--quiet",
                     "--no-write-fetch-head",
                     remote_url.stdout.strip(),
-                    f"refs/heads/{branch}:{scratch_ref}",
+                    f"{branch_ref}:{scratch_ref}",
                 ],
             )
         if fetched.returncode != 0:
@@ -280,6 +337,12 @@ def _remote_tips(
         if tip_result.returncode != 0:
             return f"unable to inspect fetched {remote}/{branch}"
         tip = tip_result.stdout.strip()
+        # If the branch disappeared during fetch, Git can fall back to another ref.
+        fetched_ref_line = f"{tip}{branch_ref_column}"
+        if fetched_ref_line != advertised:
+            current = _git(repository, lookup)
+            if current.returncode != 0 or fetched_ref_line not in current.stdout.splitlines():
+                return f"unable to verify fetched {remote}/{branch} as the remote branch tip"
         old_head = _head(repository)
         if old_head is None:
             return "unable to inspect HEAD"
@@ -490,6 +553,9 @@ def main(argv: list[str] | None = None) -> int:
             problem = str(error)
         if problem is not None:
             errors.setdefault(repository, problem)
+    for directory, problem in sorted(discovery.warnings.items()):
+        if directory not in errors:
+            print(f"warning: {directory}: {problem}", file=sys.stderr)
     if errors:
         for repository, problem in sorted(errors.items()):
             print(f"error: {repository}: {problem}", file=sys.stderr)

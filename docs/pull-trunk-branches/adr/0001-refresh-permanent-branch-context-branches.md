@@ -32,7 +32,11 @@ nonrepository targets. Skip empty `.git` directories and continue searching
 their containing directories for nested repositories. Other Git markers
 require validation. An unreadable marker or an apparent Git repository root
 that fails validation blocks the batch. Include Git's diagnostic when Git
-validation fails.
+validation fails. If permissions prevent scanning an incidental directory and
+there is no evidence of a Git repository there, warn and continue discovery.
+Check for a visible `.git` marker when the directory listing is unavailable.
+Permission failures at search roots, apparent repositories, and required
+worktrees block the batch. Other unexpected scan errors also block the batch.
 
 Require all selected repositories, discovered Branch Context targets and
 enclosing source worktrees to be clean, including untracked files, regardless
