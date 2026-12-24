@@ -119,15 +119,27 @@ Backups of existing binaries are created before replacement, and each install is
 Recursively finds local Git clones and worktrees beneath the given roots (or
 the current directory when no roots are supplied), then refreshes checked-out
 `dev`, `develop`, `development`, `main`, `master`, and `release/next`
-branches. Git metadata directories and symlinked directories are not
-traversed, while nested repositories are included.
+branches in ordinary repositories. Branch Context repositories, identified by
+a Git worktree root named `.context` or ending in `-context`, are eligible
+on any checked-out named branch. Detached HEADs are skipped.
 
-The command first checks every selected repository, including untracked files.
-If any selected repository is dirty or cannot be inspected, it performs no
-fetches or pulls. Missing remote branches are ignored. When multiple remotes
-have incoming changes, it chooses the tip containing all other incoming tips;
-equal tips use the lexicographically first remote name, while divergent tips
-reject that repository. Pulls run serially as `git pull . <inspected-tip>` to
+Nested and hidden repositories are included. Git metadata directories and
+ordinary directory symlinks encountered during recursion are skipped. An
+explicitly supplied ordinary symlink is searched at its resolved root.
+A symlink whose name or canonical target name identifies a Branch Context
+repository is followed to its validated repository root, even outside the
+search roots. Each canonical repository is updated at most once.
+
+The command first checks every selected repository, every discovered Branch
+Context target, and the nearest enclosing Git worktree of each discovered
+Branch Context symlink, including source worktrees on feature branches and
+untracked files in all required worktrees. If any required worktree is dirty
+or cannot be inspected, or a discovered Git root cannot be validated, it
+performs no remote inspection, fetches or pulls. Missing remote branches are
+ignored. When multiple remotes have incoming changes, it chooses the tip
+containing all other incoming tips. Equal tips use the lexicographically first
+remote name, while divergent tips reject that repository. Pulls run serially
+as `git pull . <inspected-tip>` to
 integrate the already-fetched inspected commit without requesting it from the
 remote again, while respecting the user's existing Git pull configuration.
 Each updated repository is reported with an abbreviated `old..new` SHA range
@@ -135,15 +147,19 @@ that can be pasted into `git log`.
 
 `--dry-run` contacts live remotes and applies the same selection rules in an
 isolated temporary Git repository. It reports `would update` results with an
-abbreviated `old..new` SHA range, but never changes a selected repository's worktree,
-refs, reflog, `FETCH_HEAD`, or object store. The normal global dirty-worktree
-gate still applies. Temporary inspection state is cleaned up on normal and
+abbreviated `old..new` SHA range, preserving the selected repositories'
+worktrees, indexes, refs, reflogs, `FETCH_HEAD` and object stores. The normal
+global dirty-worktree gate still applies, with the same discovery, eligibility
+and source-worktree checks. Temporary inspection state is cleaned up on normal and
 graceful termination; an uncatchable process stop or host failure can leave
 harmless, uniquely prefixed storage in the system temporary directory.
 
 A fetch or post-fetch inspection failure prevents a pull for its repository,
 but earlier successful fetches may leave normal fetch state, including
 `FETCH_HEAD` or remote-tracking refs.
+
+See the [pull-trunk-branches decision records](docs/pull-trunk-branches/adr/README.md)
+for the Branch Context selection and cleanliness policy.
 
 ## Development
 

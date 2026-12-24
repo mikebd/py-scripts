@@ -1,8 +1,9 @@
-"""Refresh common trunk-like branches in local Git repositories."""
+"""Refresh trunk and permanent Branch Context branches in local Git repositories."""
 
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import signal
 import subprocess
@@ -10,7 +11,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
 
@@ -41,6 +42,73 @@ class _PullPlan:
     old_head: str
 
 
+@dataclass
+class _Discovery:
+    repositories: set[Path] = field(default_factory=set[Path])
+    branch_contexts: set[Path] = field(default_factory=set[Path])
+    sources: set[Path] = field(default_factory=set[Path])
+    errors: dict[Path, str] = field(default_factory=dict[Path, str])
+
+    def resolve(self, path: Path) -> Path | None:
+        try:
+            return path.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                self.errors[path] = "unable to resolve discovery path"
+            return None
+
+    def validate(self, candidate: Path) -> bool:
+        if candidate in self.repositories:
+            return True
+        try:
+            (candidate / ".git").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            self.errors[candidate] = "unable to inspect Git repository marker"
+            return False
+        try:
+            if _repository_root(candidate) == candidate:
+                return True
+        except OSError:
+            pass
+        self.errors[candidate] = "unable to validate Git repository root"
+        return False
+
+    def add_repository(self, candidate: Path) -> None:
+        if self.validate(candidate):
+            self.repositories.add(candidate)
+            if _is_branch_context(candidate):
+                self.branch_contexts.add(candidate)
+
+    def add_context_symlink(self, link: Path, target: Path) -> None:
+        try:
+            is_directory = target.is_dir()
+        except OSError:
+            self.errors[link] = "unable to inspect directory symlink target"
+            return
+        if not is_directory or not self.validate(target):
+            return
+        self.repositories.add(target)
+        self.branch_contexts.add(target)
+
+        # The source may be outside the search roots, and may itself be a
+        # linked worktree. Stop at the nearest Git marker even if it is broken.
+        try:
+            directory = link.parent.resolve(strict=True)
+        except OSError:
+            self.errors[link] = "unable to resolve symlink source directory"
+            return
+        for parent in (directory, *directory.parents):
+            if self.validate(parent):
+                self.sources.add(parent)
+                break
+            if parent in self.errors:
+                break
+
+
 def _git(repository: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
     environment = {
         name: value for name, value in os.environ.items() if name not in _GIT_CONTEXT_ENVIRONMENT
@@ -57,20 +125,57 @@ def _git(repository: Path, arguments: list[str]) -> subprocess.CompletedProcess[
 
 def discover_repositories(search_roots: tuple[Path, ...] | list[Path]) -> tuple[Path, ...]:
     """Find validated, resolved local clone/worktree roots beneath search roots."""
-    found: set[Path] = set()
+    return tuple(sorted(_discover_repositories(search_roots).repositories))
+
+
+def _is_branch_context(path: Path) -> bool:
+    return path.name == ".context" or path.name.endswith("-context")
+
+
+def _is_context_symlink(link: Path, target: Path) -> bool:
+    return _is_branch_context(link) or _is_branch_context(target)
+
+
+def _discover_repositories(search_roots: tuple[Path, ...] | list[Path]) -> _Discovery:
+    discovery = _Discovery()
+    visited: set[Path] = set()
+
+    def on_walk_error(error: OSError) -> None:
+        if error.filename is not None and not isinstance(
+            error, (FileNotFoundError, NotADirectoryError)
+        ):
+            discovery.errors[Path(error.filename)] = "unable to scan directory"
+
     for supplied_root in search_roots:
-        root = supplied_root.resolve()
+        root = discovery.resolve(supplied_root)
+        if root is None:
+            continue
+        if supplied_root.is_symlink() and _is_context_symlink(supplied_root, root):
+            discovery.add_context_symlink(supplied_root, root)
+            continue
         if not root.is_dir():
             continue
-        for current, directories, _ in os.walk(root, topdown=True, followlinks=False):
+        for current, directories, files in os.walk(
+            root, topdown=True, onerror=on_walk_error, followlinks=False
+        ):
             current_path = Path(current)
-            git_marker = current_path / ".git"
-            if git_marker.is_dir() or git_marker.is_file():
-                candidate = _repository_root(current_path)
-                if candidate is not None:
-                    found.add(candidate)
-                directories[:] = [directory for directory in directories if directory != ".git"]
-    return tuple(sorted(found))
+            if current_path in visited:
+                directories.clear()
+                continue
+            visited.add(current_path)
+            discovery.add_repository(current_path)
+            if ".git" in directories:
+                directories.remove(".git")
+            # os.walk can classify a symlink with an inaccessible target as
+            # a file. Inspect BC-named entries in both lists.
+            candidates = directories + [name for name in files if _is_branch_context(Path(name))]
+            for name in candidates:
+                link = current_path / name
+                if link.is_symlink():
+                    target = discovery.resolve(link)
+                    if target is not None and _is_context_symlink(link, target):
+                        discovery.add_context_symlink(link, target)
+    return discovery
 
 
 def _repository_root(candidate: Path) -> Path | None:
@@ -82,8 +187,13 @@ def _repository_root(candidate: Path) -> Path | None:
 
 
 def _branch(repository: Path) -> str | None:
-    result = _git(repository, ["symbolic-ref", "--quiet", "--short", "HEAD"])
-    return result.stdout.strip() if result.returncode == 0 else None
+    result = _git(repository, ["symbolic-ref", "--quiet", "HEAD"])
+    if result.returncode == 1:
+        return None
+    reference = result.stdout.strip()
+    if result.returncode != 0 or not reference.startswith("refs/heads/"):
+        raise OSError("unable to inspect checked-out branch")
+    return reference.removeprefix("refs/heads/")
 
 
 def _head(repository: Path) -> str | None:
@@ -92,9 +202,17 @@ def _head(repository: Path) -> str | None:
 
 
 def _preflight(repository: Path) -> str | None:
-    result = _git(repository, ["status", "--porcelain", "--untracked-files=all"])
-    if result.returncode != 0:
-        return "unable to inspect worktree status"
+    result = _git(
+        repository, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"]
+    )
+    # Git can exit successfully while warning that it cannot read a directory.
+    if result.returncode != 0 or result.stderr.strip():
+        details = result.stderr.strip()
+        return (
+            f"unable to inspect worktree status: {details}"
+            if details
+            else ("unable to inspect worktree status")
+        )
     return "worktree has local changes" if result.stdout else None
 
 
@@ -305,7 +423,10 @@ def _run_selected(
 ) -> int:
     diagnostics = False
     for repository, branch in selected:
-        report, problem = processor(repository, branch)
+        try:
+            report, problem = processor(repository, branch)
+        except OSError as error:
+            report, problem = None, str(error)
         if problem is not None:
             print(f"error: {repository}: {problem}", file=sys.stderr)
             diagnostics = True
@@ -317,7 +438,11 @@ def _run_selected(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pull-trunk-branches",
-        description="Fetch and pull incoming changes for common trunk branches in local clones.",
+        description=(
+            "Refresh common trunk branches in local Git worktrees and any named branch "
+            "in Branch Context repositories (.context or *-context). "
+            "Branch Context symlink targets and enclosing source worktrees must be clean."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -332,20 +457,32 @@ def main(argv: list[str] | None = None) -> int:
     """Run the trunk-branch refresh command."""
     arguments = _build_parser().parse_args(argv)
     roots = tuple(arguments.search_roots) or (Path.cwd(),)
-    repositories = discover_repositories(roots)
+    discovery = _discover_repositories(roots)
     selected: list[tuple[Path, str]] = []
-    diagnostics = False
-    for repository in repositories:
-        branch = _branch(repository)
-        if branch is not None and branch in TRUNK_BRANCHES:
+    errors = discovery.errors
+    required_clean = discovery.branch_contexts | discovery.sources
+    for repository in sorted(discovery.repositories):
+        try:
+            branch = _branch(repository)
+        except OSError as error:
+            errors[repository] = str(error)
+            continue
+        if branch is not None and (
+            branch in TRUNK_BRANCHES or repository in discovery.branch_contexts
+        ):
             selected.append((repository, branch))
+            required_clean.add(repository)
 
-    for repository, _ in selected:
-        problem = _preflight(repository)
+    for repository in sorted(required_clean):
+        try:
+            problem = _preflight(repository)
+        except OSError as error:
+            problem = str(error)
         if problem is not None:
+            errors.setdefault(repository, problem)
+    if errors:
+        for repository, problem in sorted(errors.items()):
             print(f"error: {repository}: {problem}", file=sys.stderr)
-            diagnostics = True
-    if diagnostics:
         return 1
 
     if arguments.dry_run:

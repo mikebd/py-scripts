@@ -11,6 +11,26 @@ Its human-facing, reverse-chronological structure and change categories are
 informed by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 repository applies its own scoped release-note policy.
 
+## [v0.1.7] - Draft
+
+### Scope
+
+- `pull-trunk-branches`
+
+### Added
+
+- Discover Branch Context repositories named `.context` or ending in
+  `-context` and update any checked-out named branch, including through
+  symlinks to external repositories.
+- Deduplicate updates by canonical repository path and require all selected
+  repositories, Branch Context targets and enclosing symlink source worktrees
+  to be clean before any remote inspection, including in dry-run mode.
+
+### Fixed
+
+- Reject uninspectable Git roots or required worktree status checks before
+  contacting remotes, and suppress optional index writes during status checks.
+
 ## [v0.1.6] - 2026-11-19
 
 ### Scope

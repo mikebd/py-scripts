@@ -1,3 +1,4 @@
+import os
 import signal
 import subprocess
 from contextlib import nullcontext
@@ -40,21 +41,24 @@ def _commit(path: Path, name: str = "file") -> None:
     )
 
 
-def _repository_with_incoming_commit(tmp_path: Path) -> tuple[Path, str]:
+def _repository_with_incoming_commit(
+    tmp_path: Path, name: str = "repository", branch: str = "main"
+) -> tuple[Path, str]:
+    tmp_path.mkdir(exist_ok=True)
     remote = tmp_path / "remote.git"
     _git(tmp_path, "init", "--bare", str(remote))
-    _git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
-    repository = tmp_path / "repository"
+    _git(remote, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    repository = tmp_path / name
     repository.mkdir()
-    _git(repository, "init", "-b", "main")
+    _git(repository, "init", "-b", branch)
     _commit(repository, "base")
     _git(repository, "remote", "add", "origin", str(remote))
-    _git(repository, "push", "-u", "origin", "main")
+    _git(repository, "push", "-u", "origin", branch)
     updater = tmp_path / "updater"
     _git(tmp_path, "clone", str(remote), str(updater))
     _commit(updater, "incoming")
     tip = _git_text(updater, "rev-parse", "HEAD")
-    _git(updater, "push", "origin", "main")
+    _git(updater, "push", "origin", branch)
     return repository, tip
 
 
@@ -105,8 +109,7 @@ def test_dry_run_reports_update_without_changing_repository(
     assert command.main(["--dry-run", str(repository)]) == 0
 
     assert capsys.readouterr().out == (
-        f"{repository}: origin/main would update 1 commits\n"
-        f"  {old_head[:7]}..{tip[:7]}\n"
+        f"{repository}: origin/main would update 1 commits\n  {old_head[:7]}..{tip[:7]}\n"
     )
     assert _git_state(repository) == before
     assert list(temporary_root.iterdir()) == []
@@ -141,6 +144,303 @@ def test_discover_repositories_includes_nested_clone_and_worktree(tmp_path: Path
 
     expected = tuple(sorted((source, nested / "clone", worktree)))
     assert command.discover_repositories([tmp_path]) == expected
+
+
+def _init_repository(path: Path, branch: str = "main") -> Path:
+    path.mkdir(parents=True)
+    _git(path, "init", "-b", branch)
+    _commit(path)
+    return path
+
+
+def test_discovery_and_selection_include_branch_contexts(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    ordinary = _init_repository(tmp_path / "ordinary")
+    hidden = _init_repository(ordinary / ".context")
+    sibling = _init_repository(tmp_path / "project-context", "project")
+    feature = _init_repository(tmp_path / "feature", "feat/example")
+    detached = _init_repository(tmp_path / "detached-context")
+    _git(detached, "checkout", "--detach")
+    # Ignore the nested repository in its containing worktree.
+    (ordinary / ".git/info/exclude").write_text(".context/\n")
+    process = mocker.patch.object(command, "_process", return_value=(None, None))
+
+    assert command.discover_repositories([tmp_path]) == tuple(
+        sorted((ordinary, hidden, sibling, feature, detached))
+    )
+    assert command.main([str(tmp_path)]) == 0
+    assert {call.args for call in process.call_args_list} == {
+        (ordinary, "main"),
+        (hidden, "main"),
+        (sibling, "project"),
+    }
+
+
+def test_symlink_discovery_recognizes_names_and_canonical_targets(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    search = tmp_path / "search"
+    first = _init_repository(search / "first", "feature")
+    second = _init_repository(search / "second", "feature")
+    context = _init_repository(tmp_path / "external-context", "permanent")
+    ordinary_named_target = _init_repository(tmp_path / "external", "other")
+    ordinary = _init_repository(tmp_path / "ordinary")
+    (first / ".context").symlink_to("../../external-context", target_is_directory=True)
+    (second / "alias").symlink_to("../first/.context", target_is_directory=True)
+    (second / "named-context").symlink_to("../../external", target_is_directory=True)
+    (second / "ignored").symlink_to(ordinary, target_is_directory=True)
+    for source in (first, second):
+        (source / ".git/info/exclude").write_text(".context\nalias\nnamed-context\nignored\n")
+    discovery = command._discover_repositories([search, first, context, first / ".context"])
+    assert discovery.repositories == {first, second, context, ordinary_named_target}
+    assert discovery.branch_contexts == {context, ordinary_named_target}
+    assert discovery.sources == {first, second}
+    assert discovery.errors == {}
+
+    preflight = mocker.spy(command, "_preflight")
+    process = mocker.patch.object(command, "_process", return_value=(None, None))
+    assert command.main([str(search), str(first), str(context), str(first / ".context")]) == 0
+    assert {call.args for call in process.call_args_list} == {
+        (context, "permanent"),
+        (ordinary_named_target, "other"),
+    }
+    assert process.call_count == 2
+    assert {call.args[0] for call in preflight.call_args_list} == discovery.repositories
+    assert preflight.call_count == 4
+
+
+def test_explicit_ordinary_symlink_searches_its_resolved_root(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    ordinary = _init_repository(workspace / "repository")
+    context = _init_repository(workspace / ".context", "permanent")
+    alias = tmp_path / "alias"
+    alias.symlink_to(workspace, target_is_directory=True)
+    assert command.discover_repositories([alias]) == tuple(sorted((ordinary, context)))
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_inaccessible_context_symlink_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], explicit: bool
+) -> None:
+    target = _init_repository(tmp_path / "private" / "target-context")
+    root = tmp_path / "search"
+    root.mkdir()
+    link = root / ".context"
+    link.symlink_to(target)
+    valid = _init_repository(tmp_path / "valid")
+    inspect = mocker.patch.object(command, "_inspect")
+    target.parent.chmod(0)
+    try:
+        if os.access(target, os.F_OK):
+            pytest.skip("filesystem permissions do not restrict this process")
+        assert command.main([str(link if explicit else root), str(valid)]) == 1
+        assert f"{link}: unable to resolve discovery path" in capsys.readouterr().err
+        inspect.assert_not_called()
+    finally:
+        target.parent.chmod(0o700)
+
+
+def test_symlink_source_resolution_failure_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _init_repository(tmp_path / "source", "feature")
+    target = _init_repository(tmp_path / "target-context")
+    link = source / ".context"
+    link.symlink_to(target)
+    original_resolve = Path.resolve
+
+    def failing_resolve(path: Path, *, strict: bool = False) -> Path:
+        if path == source:
+            raise PermissionError("source unavailable")
+        return original_resolve(path, strict=strict)
+
+    mocker.patch.object(Path, "resolve", autospec=True, side_effect=failing_resolve)
+    inspect = mocker.patch.object(command, "_inspect")
+    assert command.main([str(link)]) == 1
+    assert f"{link}: unable to resolve symlink source directory" in capsys.readouterr().err
+    inspect.assert_not_called()
+
+
+def test_nearest_linked_source_worktree_is_checked(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = _init_repository(tmp_path / "primary")
+    enclosing = _init_repository(tmp_path / "enclosing")
+    source = enclosing / "linked"
+    _git(primary, "worktree", "add", "-b", "feature", str(source))
+    target = _init_repository(tmp_path / "target-context", "permanent")
+    link = source / ".context"
+    link.symlink_to(target)
+    (primary / ".git/info/exclude").write_text(".context\n")
+    (enclosing / "untracked").write_text("dirty outer repository")
+    process = mocker.patch.object(command, "_process", return_value=(None, None))
+    assert command.main([str(link)]) == 0
+    process.assert_called_once_with(target, "permanent")
+    process.reset_mock()
+    (source / "untracked").write_text("dirty nearest source")
+    assert command.main([str(link)]) == 1
+    assert f"{source}: worktree has local changes" in capsys.readouterr().err
+    process.assert_not_called()
+
+
+def test_unreadable_source_directory_status_warning_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _init_repository(tmp_path / "source", "feature")
+    target = _init_repository(tmp_path / "target-context", "permanent")
+    link = source / ".context"
+    link.symlink_to(target)
+    (source / ".git/info/exclude").write_text(".context\n")
+    private = source / "private"
+    private.mkdir()
+    (private / "untracked").write_text("dirty")
+    private.chmod(0)
+    inspect = mocker.patch.object(command, "_inspect")
+    try:
+        if os.access(private, os.R_OK):
+            pytest.skip("filesystem permissions do not restrict this process")
+        assert command.main([str(link)]) == 1
+        errors = capsys.readouterr().err
+        assert f"{source}: unable to inspect worktree status" in errors
+        inspect.assert_not_called()
+    finally:
+        private.chmod(0o700)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("dirty", ["source", "target", "other-source", "detached-target"])
+def test_dirty_branch_context_or_source_blocks_every_remote_operation(
+    tmp_path: Path,
+    mocker: MockerFixture,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: bool,
+    dirty: str,
+) -> None:
+    source = _init_repository(tmp_path / "source", "feature")
+    other_source = _init_repository(tmp_path / "other-source", "feature")
+    target = _init_repository(tmp_path / "target-context", "permanent")
+    trunk = _init_repository(tmp_path / "trunk")
+    for worktree in (source, other_source):
+        nested = worktree / "nested"
+        nested.mkdir()
+        (nested / ".context").symlink_to(target, target_is_directory=True)
+        (worktree / ".git/info/exclude").write_text("nested/.context\n")
+    if dirty == "detached-target":
+        _git(target, "checkout", "--detach")
+    dirty_path = {
+        "source": source,
+        "target": target,
+        "other-source": other_source,
+        "detached-target": target,
+    }[dirty]
+    (dirty_path / "untracked").write_text("dirty")
+    # Only the symlinks are supplied, leaving the source worktrees outside
+    # the search roots.
+    args = [str(source / "nested/.context"), str(other_source / "nested/.context"), str(trunk)]
+    if dry_run:
+        args.insert(0, "--dry-run")
+    git = mocker.spy(command, "_git")
+
+    assert command.main(args) == 1
+    assert f"{dirty_path}: worktree has local changes" in capsys.readouterr().err
+    assert all(
+        call.args[1][0] in {"rev-parse", "symbolic-ref", "--no-optional-locks"}
+        for call in git.call_args_list
+    )
+
+
+def test_invalid_targets_are_skipped_but_invalid_git_markers_block(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = _init_repository(tmp_path / "good")
+    subdirectory = good / "subdirectory"
+    subdirectory.mkdir()
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / "dangling-context").symlink_to(tmp_path / "missing")
+    (links / "subdir-context").symlink_to(subdirectory)
+    (links / "loop-context").symlink_to("loop-context")
+    assert command.discover_repositories([links, tmp_path / "missing"]) == ()
+    broken = tmp_path / "broken-context"
+    broken.mkdir()
+    (broken / ".git").write_text("gitdir: missing")
+    (links / ".context").symlink_to(broken)
+    git = mocker.spy(command, "_git")
+    assert command.main([str(links), str(good)]) == 1
+    assert f"{broken}: unable to validate Git repository root" in capsys.readouterr().err
+    assert all(
+        call.args[1][0] in {"rev-parse", "symbolic-ref", "--no-optional-locks"}
+        for call in git.call_args_list
+    )
+
+
+def test_branch_and_status_inspection_failures_gate_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    branch_failure = _init_repository(tmp_path / "branch-context")
+    status_failure = _init_repository(tmp_path / "status-context")
+    valid = _init_repository(tmp_path / "valid")
+    original_git = command._git
+
+    def failing_git(repository: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        if (
+            repository == branch_failure and arguments[0] in {"symbolic-ref", "--no-optional-locks"}
+        ) or (repository == status_failure and arguments[0] == "--no-optional-locks"):
+            return subprocess.CompletedProcess([], 128, "", "failure")
+        return original_git(repository, arguments)
+
+    mocker.patch.object(command, "_git", side_effect=failing_git)
+    inspect = mocker.patch.object(command, "_inspect")
+    assert command.main([str(valid), str(branch_failure), str(status_failure)]) == 1
+    errors = capsys.readouterr().err
+    assert f"{branch_failure}: unable to inspect checked-out branch" in errors
+    assert f"{status_failure}: unable to inspect worktree status" in errors
+    inspect.assert_not_called()
+
+
+def test_branch_context_dry_run_and_real_update(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    context, tip = _repository_with_incoming_commit(
+        tmp_path / "remote-setup", "project-context", "permanent"
+    )
+    source = _init_repository(tmp_path / "source", "feature")
+    link = source / ".context"
+    link.symlink_to(context, target_is_directory=True)
+    (source / ".git/info/exclude").write_text(".context\n")
+    old_head = _git_text(context, "rev-parse", "HEAD")
+    before = _git_state(context)
+    source_before = _git_state(source)
+    git_dir = context / ".git"
+    index_before = (git_dir / "index").read_bytes()
+    objects_before = {
+        path.relative_to(git_dir): path.read_bytes()
+        for path in (git_dir / "objects").rglob("*")
+        if path.is_file()
+    }
+    # Force a stat-cache refresh opportunity without changing tracked content.
+    (context / "base").touch()
+    args = [str(link), str(source), str(context)]
+
+    assert command.main(["--dry-run", *args]) == 0
+    preview = capsys.readouterr().out
+    assert preview == (
+        f"{context}: origin/permanent would update 1 commits\n  {old_head[:7]}..{tip[:7]}\n"
+    )
+    assert (git_dir / "index").read_bytes() == index_before
+    assert {
+        path.relative_to(git_dir): path.read_bytes()
+        for path in (git_dir / "objects").rglob("*")
+        if path.is_file()
+    } == objects_before
+    assert _git_state(context) == before
+    assert _git_state(source) == source_before
+
+    assert command.main(args) == 0
+    assert capsys.readouterr().out == preview.replace("would update", "updated")
+    assert _git_text(context, "rev-parse", "HEAD") == tip
+    assert _git_state(source) == source_before
 
 
 def test_select_tip_prefers_containing_tip(mocker: MockerFixture) -> None:
@@ -369,7 +669,9 @@ def test_main_dry_run_uses_preview(
     mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repository = Path("repository")
-    mocker.patch.object(command, "discover_repositories", return_value=(repository,))
+    mocker.patch.object(
+        command, "_discover_repositories", return_value=command._Discovery({repository})
+    )
     mocker.patch.object(command, "_branch", return_value="main")
     mocker.patch.object(command, "_preflight", return_value=None)
     preview = mocker.patch.object(command, "_preview", return_value=("would update", None))
@@ -388,7 +690,9 @@ def test_main_dirty_repository_gates_all_processing(
 ) -> None:
     first = Path("first")
     second = Path("second")
-    mocker.patch.object(command, "discover_repositories", return_value=(first, second))
+    mocker.patch.object(
+        command, "_discover_repositories", return_value=command._Discovery({first, second})
+    )
     mocker.patch.object(command, "_branch", side_effect=("main", "develop"))
     preflight = mocker.patch.object(command, "_preflight", side_effect=("dirty", None))
     process = mocker.patch.object(command, "_process")
@@ -406,7 +710,9 @@ def test_main_continues_after_repository_pull_failure(
 ) -> None:
     first = Path("first")
     second = Path("second")
-    mocker.patch.object(command, "discover_repositories", return_value=(first, second))
+    mocker.patch.object(
+        command, "_discover_repositories", return_value=command._Discovery({first, second})
+    )
     mocker.patch.object(command, "_branch", side_effect=("main", "main"))
     mocker.patch.object(command, "_preflight", return_value=None)
     process = mocker.patch.object(
@@ -422,9 +728,7 @@ def test_main_continues_after_repository_pull_failure(
     assert process.call_count == 2
 
 
-def test_main_pulls_release_next_branch(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_main_pulls_release_next_branch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     branch = "release/next"
     remote = tmp_path / "remote.git"
     _git(tmp_path, "init", "--bare", str(remote))
