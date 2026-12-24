@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mikebd-py-scripts"
-version = "0.1.6"
+version = "0.1.7"
 description = "A collection of Python scripts"
 authors = [
     { name = "Michael Ben-David" },
@@ -14,7 +14,7 @@ license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "shtab>=1.11.0",
+    "shtab>=1.14.2",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -29,15 +29,15 @@ pull-trunk-branches = "repo.pull_trunk_branches:main"
 
 [dependency-groups]
 dev = [
-    "pre-commit>=4.5.1",
-    "pyright>=1.1.408",
-    "pytest>=9.0.2",
-    "pytest-cov>=7.0.0",
-    "pytest-mock>=3.15.1",
-    "pytest-randomly>=4.0.1",
+    "pre-commit>=4.7.0",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pytest-mock>=3.17.0",
+    "pytest-randomly>=5.1.0",
     "pytest-timeout>=2.4.0",
-    "pytest-xdist>=3.8.0",
-    "ruff>=0.14.10",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.coverage.run]
