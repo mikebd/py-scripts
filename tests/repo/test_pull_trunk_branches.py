@@ -350,8 +350,72 @@ def test_dirty_branch_context_or_source_blocks_every_remote_operation(
     )
 
 
-def test_invalid_targets_are_skipped_but_invalid_git_markers_block(
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_empty_git_marker_allows_nested_repository_discovery(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], dry_run: bool
+) -> None:
+    (tmp_path / ".git").mkdir()
+    nested = _init_repository(tmp_path / "nested")
+    processor = mocker.patch.object(
+        command, "_preview" if dry_run else "_process", return_value=(None, None)
+    )
+    args = ["--dry-run", str(tmp_path)] if dry_run else [str(tmp_path)]
+
+    assert command.discover_repositories([tmp_path]) == (nested,)
+    assert command.main(args) == 0
+    assert capsys.readouterr().err == ""
+    processor.assert_called_once_with(nested, "main")
+
+
+def test_nonempty_invalid_git_directory_blocks_updates(
     tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marker = tmp_path / ".git"
+    marker.mkdir()
+    (marker / "leftover").touch()
+    _init_repository(tmp_path / "nested")
+    inspect = mocker.patch.object(command, "_inspect")
+
+    assert command.main([str(tmp_path)]) == 1
+    assert f"{tmp_path}: unable to validate Git repository root: fatal:" in capsys.readouterr().err
+    inspect.assert_not_called()
+
+
+def test_git_symlink_to_empty_directory_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (tmp_path / ".git").symlink_to(empty, target_is_directory=True)
+    _init_repository(tmp_path / "nested")
+    inspect = mocker.patch.object(command, "_inspect")
+
+    assert command.main([str(tmp_path)]) == 1
+    assert f"{tmp_path}: unable to validate Git repository root: fatal:" in capsys.readouterr().err
+    inspect.assert_not_called()
+
+
+def test_unreadable_git_directory_blocks_updates(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marker = tmp_path / ".git"
+    marker.mkdir()
+    _init_repository(tmp_path / "nested")
+    inspect = mocker.patch.object(command, "_inspect")
+    marker.chmod(0)
+    try:
+        if os.access(marker, os.R_OK):
+            pytest.skip("filesystem permissions do not restrict this process")
+        assert command.main([str(tmp_path)]) == 1
+        assert f"{tmp_path}: unable to inspect Git repository marker" in capsys.readouterr().err
+        inspect.assert_not_called()
+    finally:
+        marker.chmod(0o700)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_invalid_targets_are_skipped_but_invalid_git_markers_block(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str], dry_run: bool
 ) -> None:
     good = _init_repository(tmp_path / "good")
     subdirectory = good / "subdirectory"
@@ -366,9 +430,15 @@ def test_invalid_targets_are_skipped_but_invalid_git_markers_block(
     broken.mkdir()
     (broken / ".git").write_text("gitdir: missing")
     (links / ".context").symlink_to(broken)
+    git_error = command._git(broken, ["rev-parse", "--show-toplevel"]).stderr.strip()
+    assert git_error
     git = mocker.spy(command, "_git")
-    assert command.main([str(links), str(good)]) == 1
-    assert f"{broken}: unable to validate Git repository root" in capsys.readouterr().err
+    args = [str(links), str(good)]
+    if dry_run:
+        args.insert(0, "--dry-run")
+    assert command.main(args) == 1
+    errors = capsys.readouterr().err
+    assert f"{broken}: unable to validate Git repository root: {git_error}" in errors
     assert all(
         call.args[1][0] in {"rev-parse", "symbolic-ref", "--no-optional-locks"}
         for call in git.call_args_list

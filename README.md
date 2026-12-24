@@ -130,6 +130,11 @@ A symlink whose name or canonical target name identifies a Branch Context
 repository is followed to its validated repository root, even outside the
 search roots. Each canonical repository is updated at most once.
 
+Discovery skips empty `.git` directories and continues searching their
+containing directories for nested repositories. Invalid Git metadata, such
+as a worktree pointer to missing metadata, blocks the batch and reports Git's
+diagnostic.
+
 The command first checks every selected repository, every discovered Branch
 Context target, and the nearest enclosing Git worktree of each discovered
 Branch Context symlink, including source worktrees on feature branches and

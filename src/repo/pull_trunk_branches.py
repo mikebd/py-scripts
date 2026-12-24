@@ -6,6 +6,7 @@ import argparse
 import errno
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,19 +63,25 @@ class _Discovery:
     def validate(self, candidate: Path) -> bool:
         if candidate in self.repositories:
             return True
+        marker = candidate / ".git"
         try:
-            (candidate / ".git").lstat()
+            if stat.S_ISDIR(marker.lstat().st_mode):
+                with os.scandir(marker) as entries:
+                    if next(entries, None) is None:
+                        return False
         except (FileNotFoundError, NotADirectoryError):
             return False
-        except OSError:
-            self.errors[candidate] = "unable to inspect Git repository marker"
+        except OSError as error:
+            self.errors[candidate] = f"unable to inspect Git repository marker: {error}"
             return False
         try:
-            if _repository_root(candidate) == candidate:
+            root = _repository_root(candidate)
+            if root == candidate:
                 return True
-        except OSError:
-            pass
-        self.errors[candidate] = "unable to validate Git repository root"
+            problem = f"Git reported worktree root {root}"
+        except OSError as error:
+            problem = str(error)
+        self.errors[candidate] = f"unable to validate Git repository root: {problem}"
         return False
 
     def add_repository(self, candidate: Path) -> None:
@@ -94,8 +101,8 @@ class _Discovery:
         self.repositories.add(target)
         self.branch_contexts.add(target)
 
-        # The source may be outside the search roots, and may itself be a
-        # linked worktree. Stop at the nearest Git marker even if it is broken.
+        # The source may be outside the search roots or be a linked worktree.
+        # Skip empty .git directories and stop at the first validation failure.
         try:
             directory = link.parent.resolve(strict=True)
         except OSError:
@@ -178,12 +185,15 @@ def _discover_repositories(search_roots: tuple[Path, ...] | list[Path]) -> _Disc
     return discovery
 
 
-def _repository_root(candidate: Path) -> Path | None:
+def _repository_root(candidate: Path) -> Path:
     result = _git(candidate, ["rev-parse", "--show-toplevel"])
     if result.returncode != 0:
-        return None
-    root = Path(result.stdout.strip()).resolve()
-    return root if root == candidate.resolve() else None
+        details = result.stderr.strip() or f"git rev-parse exited with status {result.returncode}"
+        raise OSError(details)
+    root = result.stdout.removesuffix("\n")
+    if not root:
+        raise OSError("Git did not report a worktree root")
+    return Path(root).resolve()
 
 
 def _branch(repository: Path) -> str | None:

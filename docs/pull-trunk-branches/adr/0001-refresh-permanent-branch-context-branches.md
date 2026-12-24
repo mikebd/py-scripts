@@ -27,9 +27,12 @@ roots. Update each canonical target once and retain each discovered symlink's
 nearest enclosing Git worktree for cleanliness checks. Recursive discovery
 includes hidden and nested repositories and excludes Git metadata and ordinary
 directory symlinks during recursion. An explicitly supplied ordinary symlink
-is searched at its resolved root. Missing paths, dangling links and
-nonrepository targets are skipped. An apparent Git repository root that
-cannot be validated is an error.
+is searched at its resolved root. Skip missing paths, dangling links and
+nonrepository targets. Skip empty `.git` directories and continue searching
+their containing directories for nested repositories. Other Git markers
+require validation. An unreadable marker or an apparent Git repository root
+that fails validation blocks the batch. Include Git's diagnostic when Git
+validation fails.
 
 Require all selected repositories, discovered Branch Context targets and
 enclosing source worktrees to be clean, including untracked files, regardless
